@@ -14,7 +14,9 @@
 // along with this program.  If not, see <https://gnu.org>.
 
 use crate::datasets::DatasetId;
-use crate::engine::{NeuralSpaceSim, NeuronRole, OptoClamp, PlasticityBifurcationDigest};
+use crate::engine::{
+    ConnectomeLaminarAudit, NeuralSpaceSim, NeuronRole, OptoClamp, PlasticityBifurcationDigest,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeTool {
@@ -37,6 +39,9 @@ pub enum PaletteAction {
     RunPlasticitySweep,
     ExportBifurcationJson,
     ExportBifurcationCsv,
+    RunConnectomeAudit,
+    ExportConnectomeAuditJson,
+    ExportConnectomeAuditCsv,
     ExportWorksetJson,
     QuickSaveF5,
     QuickLoadF9,
@@ -116,6 +121,12 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         "Sweep prune/growth parameters and inspect efficiency & firing-rate bifurcations".to_string(),
         PaletteAction::RunPlasticitySweep,
     );
+    push(
+        "Connectome",
+        "Run Connectome & Laminar E/I Balance Audit".to_string(),
+        "Inspect clustering coefficient, directed density, E/I weight ratio, and L1-L6 role firing".to_string(),
+        PaletteAction::RunConnectomeAudit,
+    );
 
     for (id, title, sub) in [
         ("chr2_drive", "Stimulation: ChR2 Blue-Light Cortical Excitation", "Arm ChR2 tool (drive=1.55) and photostimulate hidden/L4 soma"),
@@ -177,6 +188,18 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         "Export: Plasticity Bifurcation Digest (.csv)".to_string(),
         "Write structural plasticity sweep & bifurcation metrics to CSV".to_string(),
         PaletteAction::ExportBifurcationCsv,
+    );
+    push(
+        "Export",
+        "Export: Connectome & E/I Laminar Audit (.json)".to_string(),
+        "Write graph clustering, global efficiency, E/I balance, and laminar stats to JSON".to_string(),
+        PaletteAction::ExportConnectomeAuditJson,
+    );
+    push(
+        "Export",
+        "Export: Connectome & E/I Laminar Audit (.csv)".to_string(),
+        "Write laminar role activity and graph metrics to CSV".to_string(),
+        PaletteAction::ExportConnectomeAuditCsv,
     );
     push(
         "Export",
@@ -264,6 +287,8 @@ pub struct NeuroSpaceApp {
     pub cmd_entries: Vec<PaletteEntry>,
     pub show_bifurcation_modal: bool,
     pub last_bifurcation_digest: Option<PlasticityBifurcationDigest>,
+    pub show_connectome_audit_modal: bool,
+    pub last_connectome_audit: Option<ConnectomeLaminarAudit>,
     pub status_banner: String,
     store: Option<LabStore>,
 }
@@ -316,6 +341,8 @@ impl NeuroSpaceApp {
             cmd_entries: build_palette_entries(),
             show_bifurcation_modal: false,
             last_bifurcation_digest: None,
+            show_connectome_audit_modal: false,
+            last_connectome_audit: None,
             status_banner: "Ready — Drag 3D Neural Space to orbit, Ctrl+K for command palette, F5/F9 to save/load."
                 .to_string(),
             store,
@@ -482,6 +509,51 @@ impl NeuroSpaceApp {
         }
     }
 
+    fn export_connectome_audit_dialog(&mut self, is_csv: bool) {
+        let audit = self.sim.compute_connectome_laminar_audit();
+        self.last_connectome_audit = Some(audit.clone());
+        let (default_name, filter_lbl, ext, payload_res) = if is_csv {
+            (
+                "neurospace_connectome_audit.csv",
+                "CSV Table",
+                "csv",
+                Ok(audit.to_csv()),
+            )
+        } else {
+            (
+                "neurospace_connectome_audit.json",
+                "JSON Audit",
+                "json",
+                audit
+                    .to_json_pretty()
+                    .map_err(|e| format!("JSON serialize error: {e}")),
+            )
+        };
+        let payload = match payload_res {
+            Ok(txt) => txt,
+            Err(e) => {
+                self.status_banner = e;
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_lbl, &[ext])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            match std::fs::write(&path, payload) {
+                Ok(()) => {
+                    self.status_banner = format!(
+                        "Exported connectome & E/I audit ({}) to {}",
+                        ext.to_uppercase(),
+                        path.display()
+                    );
+                }
+                Err(e) => self.status_banner = format!("Connectome audit export failed: {e}"),
+            }
+        }
+    }
+
     pub fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::SelectModel(arch) => {
@@ -608,6 +680,20 @@ impl NeuroSpaceApp {
             }
             PaletteAction::ExportBifurcationJson => self.export_bifurcation_digest_dialog(false),
             PaletteAction::ExportBifurcationCsv => self.export_bifurcation_digest_dialog(true),
+            PaletteAction::RunConnectomeAudit => {
+                let audit = self.sim.compute_connectome_laminar_audit();
+                self.status_banner = format!(
+                    "Connectome audit: density={:.4}, C={:.4}, eff={:.4}, E/I_w={:.2}",
+                    audit.directed_density,
+                    audit.clustering_coefficient,
+                    audit.global_efficiency,
+                    audit.ei_weight_ratio
+                );
+                self.last_connectome_audit = Some(audit);
+                self.show_connectome_audit_modal = true;
+            }
+            PaletteAction::ExportConnectomeAuditJson => self.export_connectome_audit_dialog(false),
+            PaletteAction::ExportConnectomeAuditCsv => self.export_connectome_audit_dialog(true),
             PaletteAction::ExportWorksetJson => self.export_workset_dialog(),
             PaletteAction::QuickSaveF5 => self.quick_save(),
             PaletteAction::QuickLoadF9 => self.quick_load(),
@@ -620,6 +706,8 @@ impl NeuroSpaceApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.cmd_palette_open {
                 self.cmd_palette_open = false;
+            } else if self.show_connectome_audit_modal {
+                self.show_connectome_audit_modal = false;
             } else if self.show_bifurcation_modal {
                 self.show_bifurcation_modal = false;
             } else if self.show_about_modal {
@@ -1053,6 +1141,9 @@ impl NeuroSpaceApp {
                         ui.horizontal_wrapped(|ui| {
                             if ui.small_button("🔬 Plasticity Bifurcation Sweep").clicked() {
                                 self.execute_palette_action(PaletteAction::RunPlasticitySweep);
+                            }
+                            if ui.small_button("🧠 Connectome & E/I Audit").clicked() {
+                                self.execute_palette_action(PaletteAction::RunConnectomeAudit);
                             }
                             if ui.small_button("Export CSV").clicked() {
                                 self.export_bifurcation_digest_dialog(true);
@@ -1584,6 +1675,98 @@ impl NeuroSpaceApp {
             }
             if let Some(is_csv) = export_req {
                 self.export_bifurcation_digest_dialog(is_csv);
+            }
+        }
+
+        if self.show_connectome_audit_modal {
+            let mut open = self.show_connectome_audit_modal;
+            let mut refresh_req = false;
+            let mut export_req: Option<bool> = None;
+            let audit_opt = self.last_connectome_audit.clone();
+            egui::Window::new("Connectome Topology & Laminar E/I Balance Audit")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(680.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    if let Some(audit) = &audit_opt {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ({}) on {} | Step {} | Active {}/{} somata | {}/{} synapses",
+                                audit.model.code(),
+                                audit.model.name(),
+                                audit.dataset.code(),
+                                audit.step_count,
+                                audit.active_neurons,
+                                audit.active_neurons + audit.ablated_neurons,
+                                audit.active_synapses,
+                                audit.active_synapses + audit.severed_synapses
+                            ))
+                            .strong(),
+                        );
+                        ui.small(format!(
+                            "Density: {:.4} | Mean Degree: {:.2} | Clustering C: {:.4} | Global Eff: {:.4} | Mean Act: {:.4} | E/I Weight Ratio: {:.2} ({} exc / {} inh syn, E/I Soma {:.2})",
+                            audit.directed_density,
+                            audit.mean_degree,
+                            audit.clustering_coefficient,
+                            audit.global_efficiency,
+                            audit.mean_firing_rate,
+                            audit.ei_weight_ratio,
+                            audit.excitatory_synapses,
+                            audit.inhibitory_synapses,
+                            audit.ei_neuron_ratio
+                        ));
+                        ui.separator();
+                        ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            egui::Grid::new("connectome_audit_grid").striped(true).show(ui, |ui| {
+                                ui.strong("Lamina / Role");
+                                ui.strong("Intact");
+                                ui.strong("Ablated");
+                                ui.strong("Clamped");
+                                ui.strong("Mean |Act|");
+                                ui.strong("Mean |Win|");
+                                ui.strong("Mean |Wout|");
+                                ui.end_row();
+                                for l in &audit.layers {
+                                    ui.label(&l.role_label);
+                                    ui.label(format!("{}", l.intact_count));
+                                    ui.label(format!("{}", l.ablated_count));
+                                    ui.label(format!("{}", l.clamped_count));
+                                    ui.label(format!("{:.4}", l.mean_activation));
+                                    ui.label(format!("{:.4}", l.mean_in_weight_abs));
+                                    ui.label(format!("{:.4}", l.mean_out_weight_abs));
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    } else {
+                        ui.label("No connectome audit computed yet.");
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Refresh Audit").clicked() {
+                            refresh_req = true;
+                        }
+                        if ui.button("Export JSON...").clicked() {
+                            export_req = Some(false);
+                        }
+                        if ui.button("Export CSV...").clicked() {
+                            export_req = Some(true);
+                        }
+                        if ui.button("Close (Esc)").clicked() {
+                            self.show_connectome_audit_modal = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_connectome_audit_modal = false;
+            }
+            if refresh_req {
+                self.execute_palette_action(PaletteAction::RunConnectomeAudit);
+            }
+            if let Some(is_csv) = export_req {
+                self.export_connectome_audit_dialog(is_csv);
             }
         }
     }

@@ -251,6 +251,77 @@ impl PlasticityBifurcationDigest {
     }
 }
 
+/// Per-role / laminar cytoarchitectural statistics inside `ConnectomeLaminarAudit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaminarLayerStat {
+    pub role_label: String,
+    pub intact_count: usize,
+    pub ablated_count: usize,
+    pub clamped_count: usize,
+    pub mean_activation: f32,
+    pub mean_in_weight_abs: f32,
+    pub mean_out_weight_abs: f32,
+}
+
+/// Quantitative connectome topology, small-world clustering, and Excitation/Inhibition (E/I) balance audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectomeLaminarAudit {
+    pub model: ModelArch,
+    pub dataset: DatasetId,
+    pub step_count: u64,
+    pub active_neurons: usize,
+    pub ablated_neurons: usize,
+    pub active_synapses: usize,
+    pub severed_synapses: usize,
+    pub directed_density: f32,
+    pub mean_degree: f32,
+    pub clustering_coefficient: f32,
+    pub global_efficiency: f32,
+    pub mean_firing_rate: f32,
+    pub excitatory_synapses: usize,
+    pub inhibitory_synapses: usize,
+    pub excitatory_weight_sum: f32,
+    pub inhibitory_weight_sum: f32,
+    pub ei_weight_ratio: f32,
+    pub ei_neuron_ratio: f32,
+    pub layers: Vec<LaminarLayerStat>,
+}
+
+impl ConnectomeLaminarAudit {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "model,dataset,step_count,role_label,intact_count,ablated_count,clamped_count,mean_activation,mean_in_weight_abs,mean_out_weight_abs,directed_density,mean_degree,clustering_coefficient,global_efficiency,mean_firing_rate,ei_weight_ratio,ei_neuron_ratio\n",
+        );
+        for l in &self.layers {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.4},{:.6},{:.6},{:.6},{:.4},{:.4}\n",
+                csv_escape(self.model.code()),
+                csv_escape(self.dataset.code()),
+                self.step_count,
+                csv_escape(&l.role_label),
+                l.intact_count,
+                l.ablated_count,
+                l.clamped_count,
+                l.mean_activation,
+                l.mean_in_weight_abs,
+                l.mean_out_weight_abs,
+                self.directed_density,
+                self.mean_degree,
+                self.clustering_coefficient,
+                self.global_efficiency,
+                self.mean_firing_rate,
+                self.ei_weight_ratio,
+                self.ei_neuron_ratio,
+            ));
+        }
+        out
+    }
+}
+
 impl SweepProgress {
     pub fn fraction(&self) -> f32 {
         if self.total_steps == 0 {
@@ -3301,6 +3372,193 @@ impl NeuralSpaceSim {
             critical_prune_threshold,
             peak_efficiency_score,
             points,
+        }
+    }
+
+    /// Computes a full topological connectome & laminar Excitation/Inhibition (E/I) balance audit
+    /// including directed graph density, Watts-Strogatz clustering coefficient, global efficiency,
+    /// excitatory/inhibitory synaptic balance, and per-role/lamina activity statistics.
+    pub fn compute_connectome_laminar_audit(&self) -> ConnectomeLaminarAudit {
+        let n = self.neurons.len();
+        let active_neurons = self.neurons.iter().filter(|node| !node.ablated).count();
+        let ablated_neurons = n.saturating_sub(active_neurons);
+        let (global_efficiency, mean_firing_rate) = self.compute_network_efficiency_and_firing_rate();
+
+        let mut active_synapses = 0usize;
+        let mut severed_synapses = 0usize;
+        let mut exc_syn = 0usize;
+        let mut inh_syn = 0usize;
+        let mut exc_w_sum = 0.0_f32;
+        let mut inh_w_sum = 0.0_f32;
+
+        let mut in_w_sum = vec![0.0_f32; n];
+        let mut in_cnt = vec![0usize; n];
+        let mut out_w_sum = vec![0.0_f32; n];
+        let mut out_cnt = vec![0usize; n];
+        let mut undir_adj: Vec<std::collections::BTreeSet<usize>> =
+            vec![std::collections::BTreeSet::new(); n];
+
+        for syn in &self.synapses {
+            if syn.severed {
+                severed_synapses += 1;
+                continue;
+            }
+            if syn.from >= n || syn.to >= n {
+                continue;
+            }
+            if self.neurons[syn.from].ablated || self.neurons[syn.to].ablated {
+                continue;
+            }
+            active_synapses += 1;
+            let w_abs = syn.weight.abs();
+            if syn.weight >= 0.0 {
+                exc_syn += 1;
+                exc_w_sum += syn.weight;
+            } else {
+                inh_syn += 1;
+                inh_w_sum += w_abs;
+            }
+            out_w_sum[syn.from] += w_abs;
+            out_cnt[syn.from] += 1;
+            in_w_sum[syn.to] += w_abs;
+            in_cnt[syn.to] += 1;
+            if syn.from != syn.to {
+                undir_adj[syn.from].insert(syn.to);
+                undir_adj[syn.to].insert(syn.from);
+            }
+        }
+
+        let directed_density = if active_neurons >= 2 {
+            (active_synapses as f32 / (active_neurons * (active_neurons - 1)) as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mean_degree = if active_neurons > 0 {
+            (2.0 * active_synapses as f32) / (active_neurons as f32)
+        } else {
+            0.0
+        };
+
+        // Watts-Strogatz undirected local clustering coefficient averaged across active somata
+        let mut clust_sum = 0.0_f32;
+        for (i, node) in self.neurons.iter().enumerate() {
+            if node.ablated {
+                continue;
+            }
+            let nbrs: Vec<usize> = undir_adj[i].iter().copied().collect();
+            let k_i = nbrs.len();
+            if k_i < 2 {
+                continue;
+            }
+            let mut edges_between = 0usize;
+            for a in 0..k_i {
+                for b in (a + 1)..k_i {
+                    if undir_adj[nbrs[a]].contains(&nbrs[b]) {
+                        edges_between += 1;
+                    }
+                }
+            }
+            let possible = k_i * (k_i - 1) / 2;
+            clust_sum += (edges_between as f32) / (possible as f32);
+        }
+        let clustering_coefficient = if active_neurons > 0 {
+            (clust_sum / active_neurons as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let mut inh_neurons = 0usize;
+        let mut exc_neurons = 0usize;
+        let mut role_groups: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (i, node) in self.neurons.iter().enumerate() {
+            let lbl = node.role.label_for_model(self.model, node.layer).to_string();
+            role_groups.entry(lbl).or_default().push(i);
+            if !node.ablated {
+                if matches!(
+                    node.role,
+                    NeuronRole::InhibitoryInterneuron | NeuronRole::MolecularInterneuronL1
+                ) {
+                    inh_neurons += 1;
+                } else {
+                    exc_neurons += 1;
+                }
+            }
+        }
+
+        let ei_weight_ratio = if inh_w_sum > 1e-6 {
+            exc_w_sum / inh_w_sum
+        } else if exc_w_sum > 0.0 {
+            99.99
+        } else {
+            0.0
+        };
+        let ei_neuron_ratio = if inh_neurons > 0 {
+            exc_neurons as f32 / inh_neurons as f32
+        } else if exc_neurons > 0 {
+            99.99
+        } else {
+            0.0
+        };
+
+        let mut layers = Vec::with_capacity(role_groups.len());
+        for (role_label, idxs) in role_groups {
+            let mut intact = 0usize;
+            let mut ablated = 0usize;
+            let mut clamped = 0usize;
+            let mut act_sum = 0.0_f32;
+            let mut in_mean_acc = 0.0_f32;
+            let mut out_mean_acc = 0.0_f32;
+            for idx in idxs {
+                let node = &self.neurons[idx];
+                if node.ablated {
+                    ablated += 1;
+                } else {
+                    intact += 1;
+                    act_sum += node.activation.abs();
+                    if node.opto_clamp != OptoClamp::None {
+                        clamped += 1;
+                    }
+                    if in_cnt[idx] > 0 {
+                        in_mean_acc += in_w_sum[idx] / in_cnt[idx] as f32;
+                    }
+                    if out_cnt[idx] > 0 {
+                        out_mean_acc += out_w_sum[idx] / out_cnt[idx] as f32;
+                    }
+                }
+            }
+            let denom = intact.max(1) as f32;
+            layers.push(LaminarLayerStat {
+                role_label,
+                intact_count: intact,
+                ablated_count: ablated,
+                clamped_count: clamped,
+                mean_activation: act_sum / denom,
+                mean_in_weight_abs: in_mean_acc / denom,
+                mean_out_weight_abs: out_mean_acc / denom,
+            });
+        }
+
+        ConnectomeLaminarAudit {
+            model: self.model,
+            dataset: self.dataset_id,
+            step_count: self.step_count,
+            active_neurons,
+            ablated_neurons,
+            active_synapses,
+            severed_synapses,
+            directed_density,
+            mean_degree,
+            clustering_coefficient,
+            global_efficiency,
+            mean_firing_rate,
+            excitatory_synapses: exc_syn,
+            inhibitory_synapses: inh_syn,
+            excitatory_weight_sum: exc_w_sum,
+            inhibitory_weight_sum: inh_w_sum,
+            ei_weight_ratio,
+            ei_neuron_ratio,
+            layers,
         }
     }
 }

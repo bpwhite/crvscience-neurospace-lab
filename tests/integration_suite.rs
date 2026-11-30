@@ -17,7 +17,8 @@
 
 use neurospace_lab::datasets::DatasetId;
 use neurospace_lab::engine::{
-    stdp_trace_delta, NeuralSpaceSim, NeuronRole, OptoClamp, M7_LIF_DT_PASS,
+    stdp_trace_delta, ConnectomeLaminarAudit, NeuralSpaceSim, NeuronRole, OptoClamp,
+    M7_LIF_DT_PASS,
 };
 use neurospace_lab::gui::{
     build_palette_entries, search_palette_entries, NeuroSpaceApp, PaletteAction, ProbeTool,
@@ -1247,4 +1248,78 @@ fn headless_gui_escape_cascades_palette_and_bifurcation_modals() {
 
     press_esc(&mut app);
     assert!(app.selected_neuron.is_none());
+}
+
+#[test]
+fn connectome_laminar_audit_ei_balance_and_exports() {
+    let mut sim = NeuralSpaceSim::new(
+        ModelArch::M13CerebralCortexGreyMatter,
+        DatasetId::D4PlantSpecies,
+        2026,
+    );
+    for _ in 0..20 {
+        sim.step_simulation();
+    }
+    let baseline = sim.compute_connectome_laminar_audit();
+    assert!(baseline.active_neurons > 0);
+    assert!(baseline.active_synapses > 0);
+    assert!(baseline.directed_density > 0.0 && baseline.directed_density <= 1.0);
+    assert!(baseline.clustering_coefficient >= 0.0 && baseline.clustering_coefficient <= 1.0);
+    assert!(baseline.global_efficiency > 0.0);
+    assert!(baseline.inhibitory_synapses > 0);
+    assert!(baseline.ei_weight_ratio > 0.0 && baseline.ei_weight_ratio.is_finite());
+    assert!(
+        baseline.layers.len() >= 5,
+        "M13 cortex should expose >= 5 distinct laminar/role groups, got {}",
+        baseline.layers.len()
+    );
+
+    let json = baseline.to_json_pretty().expect("serialize connectome JSON");
+    let parsed: ConnectomeLaminarAudit =
+        serde_json::from_str(&json).expect("deserialize connectome JSON");
+    assert_eq!(parsed.layers.len(), baseline.layers.len());
+
+    let csv = baseline.to_csv();
+    assert_eq!(csv.lines().count(), baseline.layers.len() + 1);
+    assert!(csv.contains("ei_weight_ratio"));
+
+    // Induce focal stroke and verify active count decreases and ablated count increases
+    let ablated = sim.induce_focal_stroke();
+    assert!(ablated > 0);
+    let post_stroke = sim.compute_connectome_laminar_audit();
+    assert_eq!(post_stroke.ablated_neurons, ablated);
+    assert!(post_stroke.active_neurons < baseline.active_neurons);
+}
+
+#[test]
+fn headless_gui_ctrl_k_connectome_audit_and_esc_cascade() {
+    let ctx = egui::Context::default();
+    let mut app = NeuroSpaceApp::new_headless();
+    app.running = false;
+    assert!(app.last_connectome_audit.is_none());
+    app.execute_palette_action(PaletteAction::RunConnectomeAudit);
+    assert!(app.show_connectome_audit_modal);
+    let audit = app
+        .last_connectome_audit
+        .as_ref()
+        .expect("connectome audit populated");
+    assert!(!audit.layers.is_empty());
+
+    // Escape closes connectome audit modal before touching other state
+    let mut raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(raw, |c| app.ui_step(c));
+    assert!(!app.show_connectome_audit_modal);
 }

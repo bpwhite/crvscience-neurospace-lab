@@ -85,6 +85,24 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Compute connectome topology, clustering coefficient, and laminar E/I balance audit
+    ConnectomeAudit {
+        /// Model code (M0..M14)
+        #[arg(short, long, default_value = "M13")]
+        model: String,
+        /// Dataset code (D1..D7)
+        #[arg(short, long, default_value = "D4")]
+        dataset: String,
+        /// Simulation warmup steps before auditing connectome
+        #[arg(short, long, default_value_t = 30)]
+        steps: usize,
+        /// Output format: table, json, or csv
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional path to write JSON or CSV output
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[cfg(windows)]
@@ -249,6 +267,106 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{text}");
             }
         }
+        Commands::ConnectomeAudit {
+            model,
+            dataset,
+            steps,
+            format,
+            out,
+        } => {
+            let arch = ModelArch::from_code(&model)?;
+            let ds = DatasetId::from_code(&dataset)?;
+            let mut sim = NeuralSpaceSim::new(arch, ds, 2026);
+            for _ in 0..steps {
+                sim.step_simulation();
+            }
+            let audit = sim.compute_connectome_laminar_audit();
+            let text = match format.to_ascii_lowercase().as_str() {
+                "json" => audit.to_json_pretty()?,
+                "csv" => audit.to_csv(),
+                "table" => {
+                    let mut buf = format!(
+                        "=== Connectome & Laminar E/I Audit: {} / {} (step {}, density={:.4}, C={:.4}, eff={:.4}, E/I_w={:.2}) ===\n",
+                        audit.model.code(),
+                        audit.dataset.code(),
+                        audit.step_count,
+                        audit.directed_density,
+                        audit.clustering_coefficient,
+                        audit.global_efficiency,
+                        audit.ei_weight_ratio
+                    );
+                    buf.push_str(&format!(
+                        "{:<34} {:>6} {:>6} {:>6} {:>9} {:>9} {:>9}\n",
+                        "Lamina / Role", "Intact", "Abl", "Clamp", "MeanAct", "Mean|Win|", "Mean|Wout|"
+                    ));
+                    for l in &audit.layers {
+                        buf.push_str(&format!(
+                            "{:<34} {:>6} {:>6} {:>6} {:>9.4} {:>9.4} {:>9.4}\n",
+                            l.role_label,
+                            l.intact_count,
+                            l.ablated_count,
+                            l.clamped_count,
+                            l.mean_activation,
+                            l.mean_in_weight_abs,
+                            l.mean_out_weight_abs
+                        ));
+                    }
+                    buf
+                }
+                other => {
+                    return Err(format!("Unsupported format '{other}'; expected table, json, or csv").into());
+                }
+            };
+            if let Some(out_path) = out {
+                std::fs::write(&out_path, &text)?;
+                println!(
+                    "Wrote connectome & E/I audit ({format}) to {}",
+                    out_path.display()
+                );
+            } else {
+                println!("{text}");
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_connectome_audit_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "neurospace-lab",
+            "connectome-audit",
+            "--model",
+            "M13",
+            "--dataset",
+            "D4",
+            "--steps",
+            "20",
+            "--format",
+            "json",
+            "--out",
+            "exports/audit.json",
+        ])
+        .expect("clap parses connectome-audit");
+        match parsed.command {
+            Some(Commands::ConnectomeAudit {
+                model,
+                dataset,
+                steps,
+                format,
+                out,
+            }) => {
+                assert_eq!(model, "M13");
+                assert_eq!(dataset, "D4");
+                assert_eq!(steps, 20);
+                assert_eq!(format, "json");
+                assert_eq!(out, Some(PathBuf::from("exports/audit.json")));
+            }
+            _ => panic!("unexpected command parsed"),
+        }
+    }
 }
