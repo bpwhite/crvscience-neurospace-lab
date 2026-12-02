@@ -103,6 +103,27 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Run PGD L_inf adversarial perturbation sweep and causal lesion / peri-infarct recovery audit
+    RobustnessAudit {
+        /// Model code (M0..M14)
+        #[arg(short, long, default_value = "M13")]
+        model: String,
+        /// Dataset code (D1..D7)
+        #[arg(short, long, default_value = "D4")]
+        dataset: String,
+        /// Warmup training steps before stress sweep
+        #[arg(short, long, default_value_t = 35)]
+        steps: usize,
+        /// Post-lesion recovery steps per causal intervention
+        #[arg(long, default_value_t = 20)]
+        recovery_steps: usize,
+        /// Output format: table, json, or csv
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional path to write JSON or CSV output
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[cfg(windows)]
@@ -327,6 +348,68 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{text}");
             }
         }
+        Commands::RobustnessAudit {
+            model,
+            dataset,
+            steps,
+            recovery_steps,
+            format,
+            out,
+        } => {
+            let arch = ModelArch::from_code(&model)?;
+            let ds = DatasetId::from_code(&dataset)?;
+            let sim = NeuralSpaceSim::new(arch, ds, 2026);
+            let audit = sim.run_robustness_and_lesion_audit(steps, recovery_steps);
+            let text = match format.to_ascii_lowercase().as_str() {
+                "json" => audit.to_json_pretty()?,
+                "csv" => audit.to_csv(),
+                "table" => {
+                    let mut buf = format!(
+                        "=== Adversarial & Lesion Resilience Audit: {} / {} (clean={:.2}%, eff={:.4}, AUC={:.4}) ===\n",
+                        audit.model.code(),
+                        audit.dataset.code(),
+                        audit.baseline_clean_score,
+                        audit.baseline_global_efficiency,
+                        audit.robustness_auc
+                    );
+                    buf.push_str(&format!("{:<8} {:>9} {:>9} {:>11}\n", "Eps", "Clean%", "PGD%", "Retention%"));
+                    for p in &audit.epsilon_sweep {
+                        buf.push_str(&format!(
+                            "{:<8.2} {:>8.2}% {:>8.2}% {:>10.1}%\n",
+                            p.epsilon, p.clean_score, p.adversarial_score, p.retention_pct
+                        ));
+                    }
+                    buf.push_str(&format!(
+                        "\n{:<28} {:>8} {:>8} {:>8} {:>9} {:>8}\n",
+                        "Causal Intervention", "Affected", "Pre%", "Acute%", "Recov%", "PostEff"
+                    ));
+                    for s in &audit.lesion_scenarios {
+                        buf.push_str(&format!(
+                            "{:<28} {:>8} {:>7.2}% {:>7.2}% {:>8.2}% {:>8.4}\n",
+                            s.scenario,
+                            s.affected_elements,
+                            s.pre_score,
+                            s.acute_score,
+                            s.recovered_score,
+                            s.post_global_efficiency
+                        ));
+                    }
+                    buf
+                }
+                other => {
+                    return Err(format!("Unsupported format '{other}'; expected table, json, or csv").into());
+                }
+            };
+            if let Some(out_path) = out {
+                std::fs::write(&out_path, &text)?;
+                println!(
+                    "Wrote adversarial & lesion resilience audit ({format}) to {}",
+                    out_path.display()
+                );
+            } else {
+                println!("{text}");
+            }
+        }
     }
     Ok(())
 }
@@ -365,6 +448,45 @@ mod tests {
                 assert_eq!(steps, 20);
                 assert_eq!(format, "json");
                 assert_eq!(out, Some(PathBuf::from("exports/audit.json")));
+            }
+            _ => panic!("unexpected command parsed"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_robustness_audit_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "neurospace-lab",
+            "robustness-audit",
+            "--model",
+            "M5",
+            "--dataset",
+            "D4",
+            "--steps",
+            "30",
+            "--recovery-steps",
+            "15",
+            "--format",
+            "csv",
+            "--out",
+            "exports/robustness.csv",
+        ])
+        .expect("clap parses robustness-audit");
+        match parsed.command {
+            Some(Commands::RobustnessAudit {
+                model,
+                dataset,
+                steps,
+                recovery_steps,
+                format,
+                out,
+            }) => {
+                assert_eq!(model, "M5");
+                assert_eq!(dataset, "D4");
+                assert_eq!(steps, 30);
+                assert_eq!(recovery_steps, 15);
+                assert_eq!(format, "csv");
+                assert_eq!(out, Some(PathBuf::from("exports/robustness.csv")));
             }
             _ => panic!("unexpected command parsed"),
         }

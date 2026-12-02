@@ -15,7 +15,8 @@
 
 use crate::datasets::DatasetId;
 use crate::engine::{
-    ConnectomeLaminarAudit, NeuralSpaceSim, NeuronRole, OptoClamp, PlasticityBifurcationDigest,
+    AdversarialLesionStressAudit, ConnectomeLaminarAudit, NeuralSpaceSim, NeuronRole, OptoClamp,
+    PlasticityBifurcationDigest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,9 @@ pub enum PaletteAction {
     RunConnectomeAudit,
     ExportConnectomeAuditJson,
     ExportConnectomeAuditCsv,
+    RunRobustnessAudit,
+    ExportRobustnessAuditJson,
+    ExportRobustnessAuditCsv,
     ExportWorksetJson,
     QuickSaveF5,
     QuickLoadF9,
@@ -127,6 +131,12 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         "Inspect clustering coefficient, directed density, E/I weight ratio, and L1-L6 role firing".to_string(),
         PaletteAction::RunConnectomeAudit,
     );
+    push(
+        "Resilience",
+        "Run Adversarial & Lesion Resilience Audit".to_string(),
+        "Sweep L_inf PGD eps (0.0..0.4), AUC, focal stroke, and feedback/skip tractotomy recovery".to_string(),
+        PaletteAction::RunRobustnessAudit,
+    );
 
     for (id, title, sub) in [
         ("chr2_drive", "Stimulation: ChR2 Blue-Light Cortical Excitation", "Arm ChR2 tool (drive=1.55) and photostimulate hidden/L4 soma"),
@@ -200,6 +210,18 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         "Export: Connectome & E/I Laminar Audit (.csv)".to_string(),
         "Write laminar role activity and graph metrics to CSV".to_string(),
         PaletteAction::ExportConnectomeAuditCsv,
+    );
+    push(
+        "Export",
+        "Export: Adversarial & Lesion Resilience Audit (.json)".to_string(),
+        "Write PGD L_inf sweep, robustness AUC, and causal lesion recovery to JSON".to_string(),
+        PaletteAction::ExportRobustnessAuditJson,
+    );
+    push(
+        "Export",
+        "Export: Adversarial & Lesion Resilience Audit (.csv)".to_string(),
+        "Write PGD L_inf sweep and causal lesion recovery table to CSV".to_string(),
+        PaletteAction::ExportRobustnessAuditCsv,
     );
     push(
         "Export",
@@ -289,6 +311,8 @@ pub struct NeuroSpaceApp {
     pub last_bifurcation_digest: Option<PlasticityBifurcationDigest>,
     pub show_connectome_audit_modal: bool,
     pub last_connectome_audit: Option<ConnectomeLaminarAudit>,
+    pub show_robustness_audit_modal: bool,
+    pub last_robustness_audit: Option<AdversarialLesionStressAudit>,
     pub status_banner: String,
     store: Option<LabStore>,
 }
@@ -343,6 +367,8 @@ impl NeuroSpaceApp {
             last_bifurcation_digest: None,
             show_connectome_audit_modal: false,
             last_connectome_audit: None,
+            show_robustness_audit_modal: false,
+            last_robustness_audit: None,
             status_banner: "Ready — Drag 3D Neural Space to orbit, Ctrl+K for command palette, F5/F9 to save/load."
                 .to_string(),
             store,
@@ -554,6 +580,71 @@ impl NeuroSpaceApp {
         }
     }
 
+    pub fn ensure_robustness_audit(
+        &mut self,
+        warmup_steps: usize,
+        recovery_steps: usize,
+    ) -> &AdversarialLesionStressAudit {
+        let needs_compute = self
+            .last_robustness_audit
+            .as_ref()
+            .map_or(true, |a| a.model != self.sim.model || a.dataset != self.sim.dataset_id);
+        if needs_compute {
+            self.last_robustness_audit = Some(
+                self.sim
+                    .run_robustness_and_lesion_audit(warmup_steps, recovery_steps),
+            );
+        }
+        self.last_robustness_audit.get_or_insert_with(|| {
+            self.sim
+                .run_robustness_and_lesion_audit(warmup_steps, recovery_steps)
+        })
+    }
+
+    fn export_robustness_audit_dialog(&mut self, is_csv: bool) {
+        let audit = self.ensure_robustness_audit(30, 15).clone();
+        let (default_name, filter_lbl, ext, payload_res) = if is_csv {
+            (
+                "neurospace_robustness_audit.csv",
+                "CSV Table",
+                "csv",
+                Ok(audit.to_csv()),
+            )
+        } else {
+            (
+                "neurospace_robustness_audit.json",
+                "JSON Audit",
+                "json",
+                audit
+                    .to_json_pretty()
+                    .map_err(|e| format!("JSON serialize error: {e}")),
+            )
+        };
+        let payload = match payload_res {
+            Ok(txt) => txt,
+            Err(e) => {
+                self.status_banner = e;
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_lbl, &[ext])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            match std::fs::write(&path, payload) {
+                Ok(()) => {
+                    self.status_banner = format!(
+                        "Exported adversarial & lesion resilience audit ({}) to {}",
+                        ext.to_uppercase(),
+                        path.display()
+                    );
+                }
+                Err(e) => self.status_banner = format!("Robustness audit export failed: {e}"),
+            }
+        }
+    }
+
     pub fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::SelectModel(arch) => {
@@ -694,6 +785,19 @@ impl NeuroSpaceApp {
             }
             PaletteAction::ExportConnectomeAuditJson => self.export_connectome_audit_dialog(false),
             PaletteAction::ExportConnectomeAuditCsv => self.export_connectome_audit_dialog(true),
+            PaletteAction::RunRobustnessAudit => {
+                let audit = self.sim.run_robustness_and_lesion_audit(30, 15);
+                self.status_banner = format!(
+                    "Resilience audit: clean={:.1}%, PGD AUC={:.4}, scenarios={}",
+                    audit.baseline_clean_score,
+                    audit.robustness_auc,
+                    audit.lesion_scenarios.len()
+                );
+                self.last_robustness_audit = Some(audit);
+                self.show_robustness_audit_modal = true;
+            }
+            PaletteAction::ExportRobustnessAuditJson => self.export_robustness_audit_dialog(false),
+            PaletteAction::ExportRobustnessAuditCsv => self.export_robustness_audit_dialog(true),
             PaletteAction::ExportWorksetJson => self.export_workset_dialog(),
             PaletteAction::QuickSaveF5 => self.quick_save(),
             PaletteAction::QuickLoadF9 => self.quick_load(),
@@ -706,6 +810,8 @@ impl NeuroSpaceApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.cmd_palette_open {
                 self.cmd_palette_open = false;
+            } else if self.show_robustness_audit_modal {
+                self.show_robustness_audit_modal = false;
             } else if self.show_connectome_audit_modal {
                 self.show_connectome_audit_modal = false;
             } else if self.show_bifurcation_modal {
@@ -1767,6 +1873,97 @@ impl NeuroSpaceApp {
             }
             if let Some(is_csv) = export_req {
                 self.export_connectome_audit_dialog(is_csv);
+            }
+        }
+
+        if self.show_robustness_audit_modal {
+            let mut open = self.show_robustness_audit_modal;
+            let mut rerun_req = false;
+            let mut export_req: Option<bool> = None;
+            let audit_opt = self.last_robustness_audit.clone();
+            egui::Window::new("Adversarial L_inf & Causal Lesion Resilience Audit")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(680.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    if let Some(audit) = &audit_opt {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ({}) on {} | Clean: {:.2}% | PGD AUC: {:.4} | Baseline NetEff: {:.4}",
+                                audit.model.code(),
+                                audit.model.name(),
+                                audit.dataset.code(),
+                                audit.baseline_clean_score,
+                                audit.robustness_auc,
+                                audit.baseline_global_efficiency
+                            ))
+                            .strong(),
+                        );
+                        ui.separator();
+                        ui.strong("PGD L_inf Perturbation Ladder");
+                        egui::Grid::new("robustness_eps_grid").striped(true).show(ui, |ui| {
+                            ui.strong("Epsilon");
+                            ui.strong("Clean %");
+                            ui.strong("Adversarial %");
+                            ui.strong("Retention %");
+                            ui.end_row();
+                            for p in &audit.epsilon_sweep {
+                                ui.label(format!("{:.2}", p.epsilon));
+                                ui.label(format!("{:.2}%", p.clean_score));
+                                ui.label(format!("{:.2}%", p.adversarial_score));
+                                ui.label(format!("{:.1}%", p.retention_pct));
+                                ui.end_row();
+                            }
+                        });
+                        ui.separator();
+                        ui.strong("Causal Lesion & Peri-Infarct Recovery");
+                        egui::Grid::new("robustness_lesion_grid").striped(true).show(ui, |ui| {
+                            ui.strong("Intervention");
+                            ui.strong("Affected");
+                            ui.strong("Pre %");
+                            ui.strong("Acute %");
+                            ui.strong("Recovered %");
+                            ui.strong("Post NetEff");
+                            ui.end_row();
+                            for s in &audit.lesion_scenarios {
+                                ui.label(&s.scenario);
+                                ui.label(format!("{}", s.affected_elements));
+                                ui.label(format!("{:.2}%", s.pre_score));
+                                ui.label(format!("{:.2}%", s.acute_score));
+                                ui.label(format!("{:.2}% ({:+.2}%)", s.recovered_score, s.recovery_gain_pct));
+                                ui.label(format!("{:.4}", s.post_global_efficiency));
+                                ui.end_row();
+                            }
+                        });
+                    } else {
+                        ui.label("No robustness & lesion audit computed yet.");
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Re-Run Stress Sweep").clicked() {
+                            rerun_req = true;
+                        }
+                        if ui.button("Export JSON...").clicked() {
+                            export_req = Some(false);
+                        }
+                        if ui.button("Export CSV...").clicked() {
+                            export_req = Some(true);
+                        }
+                        if ui.button("Close (Esc)").clicked() {
+                            self.show_robustness_audit_modal = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_robustness_audit_modal = false;
+            }
+            if rerun_req {
+                self.execute_palette_action(PaletteAction::RunRobustnessAudit);
+            }
+            if let Some(is_csv) = export_req {
+                self.export_robustness_audit_dialog(is_csv);
             }
         }
     }

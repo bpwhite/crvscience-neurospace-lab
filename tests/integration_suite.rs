@@ -1323,3 +1323,54 @@ fn headless_gui_ctrl_k_connectome_audit_and_esc_cascade() {
     let _ = ctx.run(raw, |c| app.ui_step(c));
     assert!(!app.show_connectome_audit_modal);
 }
+
+#[test]
+fn adversarial_lesion_stress_audit_and_ctrl_k_modal() {
+    let sim = NeuralSpaceSim::new(
+        ModelArch::M13CerebralCortexGreyMatter,
+        DatasetId::D4PlantSpecies,
+        2026,
+    );
+    let audit = sim.run_robustness_and_lesion_audit(20, 12);
+    assert_eq!(audit.epsilon_sweep.len(), 6);
+    assert_eq!(audit.lesion_scenarios.len(), 3);
+    assert!(audit.robustness_auc > 0.0 && audit.robustness_auc <= 1.0);
+    assert!(audit.epsilon_sweep[0].adversarial_score >= audit.epsilon_sweep[5].adversarial_score - 1e-3);
+    for s in &audit.lesion_scenarios {
+        assert!(s.affected_elements > 0, "scenario {} affected 0 elements", s.scenario);
+    }
+
+    let json = audit.to_json_pretty().expect("serialize robustness JSON");
+    let parsed: neurospace_lab::engine::AdversarialLesionStressAudit =
+        serde_json::from_str(&json).expect("deserialize robustness JSON");
+    assert_eq!(parsed.epsilon_sweep.len(), 6);
+    assert_eq!(parsed.lesion_scenarios.len(), 3);
+
+    let csv = audit.to_csv();
+    assert_eq!(csv.lines().count(), 1 + 6 + 3);
+    assert!(csv.contains("Focal Stroke"));
+
+    let ctx = egui::Context::default();
+    let mut app = NeuroSpaceApp::new_headless();
+    app.running = false;
+    app.execute_palette_action(PaletteAction::RunRobustnessAudit);
+    assert!(app.show_robustness_audit_modal);
+    assert!(app.last_robustness_audit.is_some());
+
+    let mut raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(raw, |c| app.ui_step(c));
+    assert!(!app.show_robustness_audit_modal);
+}

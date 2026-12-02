@@ -67,6 +67,7 @@ All single-key navigation and wetbench shortcuts are guarded by `!ctx.wants_keyb
 | `bench-model` | `-m, --model <M0..M14>` (`M13`), `-s, --steps <N>` (`60`) | Locks architecture and benchmarks all 7 datasets (`D1`–`D7`) |
 | `plasticity-sweep` | `-m, --model`, `-d, --dataset`, `-s, --steps`, `--format <table\|json\|csv>`, `--out <PATH>` | Runs structural plasticity parameter sweep & network-efficiency / firing-rate bifurcation digest |
 | `connectome-audit` | `-m, --model`, `-d, --dataset`, `-s, --steps`, `--format <table\|json\|csv>`, `--out <PATH>` | Computes directed graph density, Watts–Strogatz clustering coefficient, global efficiency, E/I balance, and per-lamina firing/weight breakdown |
+| `robustness-audit` | `-m, --model`, `-d, --dataset`, `-s, --steps`, `--recovery-steps <N>`, `--format <table\|json\|csv>`, `--out <PATH>` | Runs `L_inf` PGD perturbation sweep (`eps = 0.00..0.40`), robustness AUC, and causal lesion/tractotomy + peri-infarct recovery audit |
 | `export-sample-workset` | — | Steps `M13` on `D7` for 25 ticks and prints SHA-256 `.neuroworkset.json` to stdout |
 
 ---
@@ -79,9 +80,9 @@ NeuroSpace Lab models **15 architectures across 5 evolutionary tiers** evaluated
 |---|---|---|
 | `src/models.rs` | Taxonomy & Hyperparameters | `ModelTier` (I–V), `ModelArch` (`M0`–`M14`), `OutputGoal` (5 objectives), `RenderMode` (5 modes), `HyperParams` |
 | `src/datasets.rs` | Deterministic Benchmarks | `D1`–`D7` synthetic-scientific cohorts (`240` train + val split) across classification, regression, kinematic control, and multi-property QSAR |
-| `src/engine.rs` | Simulation & Plasticity Engine | Synchronous wavefront backprop (`1 - a²`), exponential LIF leak (`exp(-dt / τ)`), asymmetric STDP (`A+ x_pre s_post - A- x_post s_pre`), two-compartment M13 L1 apical vs. basal `Ca²⁺` integration, FGSM/PGD evaluation, incremental non-blocking sweeps, Connectome & Laminar E/I Balance Audit |
+| `src/engine.rs` | Simulation & Plasticity Engine | Synchronous wavefront backprop (`1 - a²`), exponential LIF leak (`exp(-dt / τ)`), asymmetric STDP (`A+ x_pre s_post - A- x_post s_pre`), two-compartment M13 L1 apical vs. basal `Ca²⁺` integration, FGSM/PGD evaluation, incremental non-blocking sweeps, Connectome & Laminar E/I Balance Audit, and Adversarial `L_inf` + Causal Lesion Resilience Audit |
 | `src/renderer_3d.rs` | Safe-Rust 3D Renderer | Homogeneous 4D near-plane & frustum segment clipping, 3D world-space cubic Bezier flow wisps, lit 3D pyramidal prisms & tapered apical cylinders with depth fog, damped orbit/pan/zoom camera |
-| `src/gui.rs` | Workstation HUD | Non-blocking batch sweep progress bar, `!wants_keyboard_input()` hotkeys, sparklines with lesion event tags, X-axis sample ticks & Pre/Acute legend, Connectome & E/I Audit modal, `Ctrl+K` palette, expanded `F1` help modal |
+| `src/gui.rs` | Workstation HUD | Non-blocking batch sweep progress bar, `!wants_keyboard_input()` hotkeys, sparklines with lesion event tags, X-axis sample ticks & Pre/Acute legend, Connectome & E/I Audit modal, Adversarial & Lesion Resilience modal, `Ctrl+K` palette, expanded `F1` help modal |
 | `src/persistence.rs` | Persistence & Integrity | Bundled SQLite WAL (`save_slots`, `comparison_runs`) + canonical SHA-256 `.neuroworkset.json` worksets |
 
 ### 15 Architectures (`M0`–`M14`)
@@ -105,7 +106,7 @@ Baseline manifest recorded in [`validation/neurospace_lab_validation_summary.jso
 | Models / Datasets | `15` (`M0`–`M14`) / `7` (`D1`–`D7`) | `src/models.rs`, `src/datasets.rs` |
 | Preprint Reference | `APP-PREPRINT-19` | `validation/neurospace_lab_validation_summary.json` |
 | Baseline Validation Suite | `13 passed / 13 total` (`2.17 s`) | `validation/neurospace_lab_validation_summary.json` |
-| Upgraded Test Suite | `30 passed; 0 failed; 0 ignored` (`1` CLI parser test in `src/main.rs`, `29` integration tests in `tests/integration_suite.rs`, `0` compiler warnings via `$env:CARGO_BUILD_JOBS='4'; cargo test --release`) | `src/main.rs`, `tests/integration_suite.rs` |
+| Upgraded Test Suite | `32 passed; 0 failed; 0 ignored` (`2` CLI parser tests in `src/main.rs`, `30` integration tests in `tests/integration_suite.rs`, `0` compiler warnings via `$env:CARGO_BUILD_JOBS='4'; cargo test --release`) | `src/main.rs`, `tests/integration_suite.rs` |
 
 ---
 

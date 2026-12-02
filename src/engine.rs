@@ -322,6 +322,82 @@ impl ConnectomeLaminarAudit {
     }
 }
 
+/// One row of the `L_inf` PGD adversarial perturbation sweep inside `AdversarialLesionStressAudit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdversarialEpsilonPoint {
+    pub epsilon: f32,
+    pub clean_score: f32,
+    pub adversarial_score: f32,
+    pub retention_pct: f32,
+}
+
+/// One causal structural lesion / tractotomy intervention probe inside `AdversarialLesionStressAudit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CausalLesionScenario {
+    pub scenario: String,
+    pub affected_elements: usize,
+    pub pre_score: f32,
+    pub acute_score: f32,
+    pub recovered_score: f32,
+    pub recovery_gain_pct: f32,
+    pub post_global_efficiency: f32,
+}
+
+/// Combined `L_inf` PGD adversarial stress-sweep and causal lesion / peri-infarct recovery audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdversarialLesionStressAudit {
+    pub model: ModelArch,
+    pub dataset: DatasetId,
+    pub warmup_steps: usize,
+    pub recovery_steps: usize,
+    pub baseline_clean_score: f32,
+    pub baseline_global_efficiency: f32,
+    pub robustness_auc: f32,
+    pub epsilon_sweep: Vec<AdversarialEpsilonPoint>,
+    pub lesion_scenarios: Vec<CausalLesionScenario>,
+}
+
+impl AdversarialLesionStressAudit {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "model,dataset,kind,label,param_or_affected,baseline_or_pre,acute_or_adv,recovered_or_retention,post_efficiency,robustness_auc\n",
+        );
+        for p in &self.epsilon_sweep {
+            out.push_str(&format!(
+                "{},{},adversarial,eps_{:.2},{:.2},{:.4},{:.4},{:.4},{:.6},{:.6}\n",
+                csv_escape(self.model.code()),
+                csv_escape(self.dataset.code()),
+                p.epsilon,
+                p.epsilon,
+                p.clean_score,
+                p.adversarial_score,
+                p.retention_pct,
+                self.baseline_global_efficiency,
+                self.robustness_auc,
+            ));
+        }
+        for s in &self.lesion_scenarios {
+            out.push_str(&format!(
+                "{},{},lesion,{},{},{:.4},{:.4},{:.4},{:.6},{:.6}\n",
+                csv_escape(self.model.code()),
+                csv_escape(self.dataset.code()),
+                csv_escape(&s.scenario),
+                s.affected_elements,
+                s.pre_score,
+                s.acute_score,
+                s.recovery_gain_pct,
+                s.post_global_efficiency,
+                self.robustness_auc,
+            ));
+        }
+        out
+    }
+}
+
 impl SweepProgress {
     pub fn fraction(&self) -> f32 {
         if self.total_steps == 0 {
@@ -3559,6 +3635,102 @@ impl NeuralSpaceSim {
             ei_weight_ratio,
             ei_neuron_ratio,
             layers,
+        }
+    }
+
+    /// Runs a combined `L_inf` PGD adversarial perturbation sweep (`eps = 0.00..0.40`)
+    /// and causal lesion/tractotomy + peri-infarct recovery stress audit on a cloned probe.
+    pub fn run_robustness_and_lesion_audit(
+        &self,
+        warmup_steps: usize,
+        recovery_steps: usize,
+    ) -> AdversarialLesionStressAudit {
+        let warmup = warmup_steps.clamp(5, 160);
+        let recov = recovery_steps.clamp(5, 120);
+
+        let mut base_probe = Self::new(self.model, self.dataset_id, 2026);
+        base_probe.goal = self.goal;
+        base_probe.params = self.params.clone();
+        for _ in 0..warmup {
+            base_probe.step_simulation();
+        }
+        base_probe.evaluate_validation_core();
+        let baseline_clean = base_probe.primary_metric;
+        let (baseline_eff, _) = base_probe.compute_network_efficiency_and_firing_rate();
+
+        let eps_grid = [0.00_f32, 0.05, 0.10, 0.20, 0.30, 0.40];
+        let mut epsilon_sweep = Vec::with_capacity(eps_grid.len());
+        for &eps in &eps_grid {
+            let mut p = base_probe.clone();
+            p.params.adversarial_eps = eps;
+            p.evaluate_validation_core();
+            let retention = if baseline_clean > 1e-4 {
+                (p.adversarial_margin / baseline_clean * 100.0).clamp(0.0, 120.0)
+            } else {
+                0.0
+            };
+            epsilon_sweep.push(AdversarialEpsilonPoint {
+                epsilon: eps,
+                clean_score: p.primary_metric,
+                adversarial_score: p.adversarial_margin,
+                retention_pct: retention,
+            });
+        }
+
+        // Trapezoidal area under normalized adversarial score curve over [0.0, 0.40]
+        let mut auc_sum = 0.0_f32;
+        for w in epsilon_sweep.windows(2) {
+            let de = w[1].epsilon - w[0].epsilon;
+            auc_sum += 0.5 * (w[0].adversarial_score + w[1].adversarial_score) * de;
+        }
+        let max_eps = eps_grid.last().copied().unwrap_or(0.40).max(1e-4);
+        let robustness_auc = (auc_sum / (100.0 * max_eps)).clamp(0.0, 1.0);
+
+        let mut lesion_scenarios = Vec::with_capacity(3);
+        for (idx, label) in [
+            "Focal Stroke (25% Cluster)",
+            "Feedback Tractotomy",
+            "Skip/Lateral Tractotomy",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut p = base_probe.clone();
+            let pre_score = p.primary_metric;
+            let affected = match idx {
+                0 => p.induce_focal_stroke(),
+                1 => p.sever_feedback_tracts(),
+                _ => p.sever_lateral_skip_tracts(),
+            };
+            let acute_score = p.primary_metric;
+            for _ in 0..recov {
+                p.step_simulation();
+            }
+            p.evaluate_validation_core();
+            let recovered_score = p.primary_metric;
+            let (post_eff, _) = p.compute_network_efficiency_and_firing_rate();
+            let recovery_gain_pct = recovered_score - acute_score;
+            lesion_scenarios.push(CausalLesionScenario {
+                scenario: label.to_string(),
+                affected_elements: affected,
+                pre_score,
+                acute_score,
+                recovered_score,
+                recovery_gain_pct,
+                post_global_efficiency: post_eff,
+            });
+        }
+
+        AdversarialLesionStressAudit {
+            model: self.model,
+            dataset: self.dataset_id,
+            warmup_steps: warmup,
+            recovery_steps: recov,
+            baseline_clean_score: baseline_clean,
+            baseline_global_efficiency: baseline_eff,
+            robustness_auc,
+            epsilon_sweep,
+            lesion_scenarios,
         }
     }
 }
