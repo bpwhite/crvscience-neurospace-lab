@@ -16,7 +16,7 @@
 use crate::datasets::DatasetId;
 use crate::engine::{
     AdversarialLesionStressAudit, ConnectomeLaminarAudit, NeuralSpaceSim, NeuronRole, OptoClamp,
-    PlasticityBifurcationDigest,
+    PlasticityBifurcationDigest, SpectralSynchronyAudit,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,9 @@ pub enum PaletteAction {
     RunRobustnessAudit,
     ExportRobustnessAuditJson,
     ExportRobustnessAuditCsv,
+    RunSpectralAudit,
+    ExportSpectralAuditJson,
+    ExportSpectralAuditCsv,
     ExportWorksetJson,
     QuickSaveF5,
     QuickLoadF9,
@@ -137,6 +140,12 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         "Sweep L_inf PGD eps (0.0..0.4), AUC, focal stroke, and feedback/skip tractotomy recovery".to_string(),
         PaletteAction::RunRobustnessAudit,
     );
+    push(
+        "Spectral",
+        "Run Population Spectral & Criticality Audit".to_string(),
+        "Compute DFT Delta..Gamma bandpower, spectral entropy, Golomb-Hansel synchrony, Fano factor & branching sigma".to_string(),
+        PaletteAction::RunSpectralAudit,
+    );
 
     for (id, title, sub) in [
         ("chr2_drive", "Stimulation: ChR2 Blue-Light Cortical Excitation", "Arm ChR2 tool (drive=1.55) and photostimulate hidden/L4 soma"),
@@ -222,6 +231,18 @@ pub fn build_palette_entries() -> Vec<PaletteEntry> {
         "Export: Adversarial & Lesion Resilience Audit (.csv)".to_string(),
         "Write PGD L_inf sweep and causal lesion recovery table to CSV".to_string(),
         PaletteAction::ExportRobustnessAuditCsv,
+    );
+    push(
+        "Export",
+        "Export: Population Spectral & Criticality Audit (.json)".to_string(),
+        "Write DFT bandpower, synchrony index, Fano factor, and laminar spectral stats to JSON".to_string(),
+        PaletteAction::ExportSpectralAuditJson,
+    );
+    push(
+        "Export",
+        "Export: Population Spectral & Criticality Audit (.csv)".to_string(),
+        "Write DFT bandpower and laminar spectral table to CSV".to_string(),
+        PaletteAction::ExportSpectralAuditCsv,
     );
     push(
         "Export",
@@ -313,6 +334,8 @@ pub struct NeuroSpaceApp {
     pub last_connectome_audit: Option<ConnectomeLaminarAudit>,
     pub show_robustness_audit_modal: bool,
     pub last_robustness_audit: Option<AdversarialLesionStressAudit>,
+    pub show_spectral_audit_modal: bool,
+    pub last_spectral_audit: Option<SpectralSynchronyAudit>,
     pub status_banner: String,
     store: Option<LabStore>,
 }
@@ -369,6 +392,8 @@ impl NeuroSpaceApp {
             last_connectome_audit: None,
             show_robustness_audit_modal: false,
             last_robustness_audit: None,
+            show_spectral_audit_modal: false,
+            last_spectral_audit: None,
             status_banner: "Ready — Drag 3D Neural Space to orbit, Ctrl+K for command palette, F5/F9 to save/load."
                 .to_string(),
             store,
@@ -645,6 +670,71 @@ impl NeuroSpaceApp {
         }
     }
 
+    pub fn ensure_spectral_audit(
+        &mut self,
+        warmup_steps: usize,
+        window_steps: usize,
+    ) -> &SpectralSynchronyAudit {
+        let needs_compute = self
+            .last_spectral_audit
+            .as_ref()
+            .map_or(true, |a| a.model != self.sim.model || a.dataset != self.sim.dataset_id);
+        if needs_compute {
+            self.last_spectral_audit = Some(
+                self.sim
+                    .run_spectral_synchrony_audit(warmup_steps, window_steps),
+            );
+        }
+        self.last_spectral_audit.get_or_insert_with(|| {
+            self.sim
+                .run_spectral_synchrony_audit(warmup_steps, window_steps)
+        })
+    }
+
+    fn export_spectral_audit_dialog(&mut self, is_csv: bool) {
+        let audit = self.ensure_spectral_audit(30, 64).clone();
+        let (default_name, filter_lbl, ext, payload_res) = if is_csv {
+            (
+                "neurospace_spectral_audit.csv",
+                "CSV Table",
+                "csv",
+                Ok(audit.to_csv()),
+            )
+        } else {
+            (
+                "neurospace_spectral_audit.json",
+                "JSON Audit",
+                "json",
+                audit
+                    .to_json_pretty()
+                    .map_err(|e| format!("JSON serialize error: {e}")),
+            )
+        };
+        let payload = match payload_res {
+            Ok(txt) => txt,
+            Err(e) => {
+                self.status_banner = e;
+                return;
+            }
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_lbl, &[ext])
+            .set_file_name(default_name)
+            .save_file()
+        {
+            match std::fs::write(&path, payload) {
+                Ok(()) => {
+                    self.status_banner = format!(
+                        "Exported spectral & criticality audit ({}) to {}",
+                        ext.to_uppercase(),
+                        path.display()
+                    );
+                }
+                Err(e) => self.status_banner = format!("Spectral audit export failed: {e}"),
+            }
+        }
+    }
+
     pub fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::SelectModel(arch) => {
@@ -798,6 +888,20 @@ impl NeuroSpaceApp {
             }
             PaletteAction::ExportRobustnessAuditJson => self.export_robustness_audit_dialog(false),
             PaletteAction::ExportRobustnessAuditCsv => self.export_robustness_audit_dialog(true),
+            PaletteAction::RunSpectralAudit => {
+                let audit = self.sim.run_spectral_synchrony_audit(30, 64);
+                self.status_banner = format!(
+                    "Spectral audit: {} | peak={:.1} Hz, sync chi={:.3}, sigma={:.3}",
+                    audit.dynamical_regime,
+                    audit.peak_frequency_hz,
+                    audit.synchrony_index,
+                    audit.branching_ratio_sigma
+                );
+                self.last_spectral_audit = Some(audit);
+                self.show_spectral_audit_modal = true;
+            }
+            PaletteAction::ExportSpectralAuditJson => self.export_spectral_audit_dialog(false),
+            PaletteAction::ExportSpectralAuditCsv => self.export_spectral_audit_dialog(true),
             PaletteAction::ExportWorksetJson => self.export_workset_dialog(),
             PaletteAction::QuickSaveF5 => self.quick_save(),
             PaletteAction::QuickLoadF9 => self.quick_load(),
@@ -810,6 +914,8 @@ impl NeuroSpaceApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.cmd_palette_open {
                 self.cmd_palette_open = false;
+            } else if self.show_spectral_audit_modal {
+                self.show_spectral_audit_modal = false;
             } else if self.show_robustness_audit_modal {
                 self.show_robustness_audit_modal = false;
             } else if self.show_connectome_audit_modal {
@@ -1964,6 +2070,96 @@ impl NeuroSpaceApp {
             }
             if let Some(is_csv) = export_req {
                 self.export_robustness_audit_dialog(is_csv);
+            }
+        }
+        if self.show_spectral_audit_modal {
+            let mut open = self.show_spectral_audit_modal;
+            let mut rerun_req = false;
+            let mut export_req: Option<bool> = None;
+            let audit_opt = self.last_spectral_audit.clone();
+            egui::Window::new("Population Spectral Power, Synchrony & Criticality Audit")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(640.0)
+                .show(ctx, |ui| {
+                    if let Some(audit) = audit_opt {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} on {} | {} (warmup={}, window={} @ {:.0} Hz)",
+                                audit.model.code(),
+                                audit.dataset.code(),
+                                audit.dynamical_regime,
+                                audit.warmup_steps,
+                                audit.window_steps,
+                                audit.sample_rate_hz
+                            ))
+                            .strong(),
+                        );
+                        ui.label(format!(
+                            "Peak Freq: {:.2} Hz | Spectral Entropy H: {:.3} | Synchrony chi: {:.3} | Mean Fano: {:.3} | Branching sigma: {:.3}",
+                            audit.peak_frequency_hz,
+                            audit.spectral_entropy,
+                            audit.synchrony_index,
+                            audit.mean_fano_factor,
+                            audit.branching_ratio_sigma
+                        ));
+                        ui.separator();
+                        ui.label(format!(
+                            "Bandpower: Delta {:.1}% | Theta {:.1}% | Alpha {:.1}% | Beta {:.1}% | Gamma {:.1}%",
+                            audit.delta_power_rel * 100.0,
+                            audit.theta_power_rel * 100.0,
+                            audit.alpha_power_rel * 100.0,
+                            audit.beta_power_rel * 100.0,
+                            audit.gamma_power_rel * 100.0
+                        ));
+                        ui.separator();
+                        egui::Grid::new("spectral_layer_grid")
+                            .striped(true)
+                            .spacing([12.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.strong("Layer");
+                                ui.strong("Role");
+                                ui.strong("N");
+                                ui.strong("Mean Act");
+                                ui.strong("Fano");
+                                ui.end_row();
+                                for ls in &audit.layer_stats {
+                                    ui.label(format!("L{}", ls.layer));
+                                    ui.label(&ls.role_label);
+                                    ui.label(format!("{}", ls.neuron_count));
+                                    ui.label(format!("{:.4}", ls.mean_activity));
+                                    ui.label(format!("{:.4}", ls.mean_fano_factor));
+                                    ui.end_row();
+                                }
+                            });
+                    } else {
+                        ui.label("No spectral audit computed yet.");
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Re-Run Spectral Window").clicked() {
+                            rerun_req = true;
+                        }
+                        if ui.button("Export JSON...").clicked() {
+                            export_req = Some(false);
+                        }
+                        if ui.button("Export CSV...").clicked() {
+                            export_req = Some(true);
+                        }
+                        if ui.button("Close (Esc)").clicked() {
+                            self.show_spectral_audit_modal = false;
+                        }
+                    });
+                });
+            if !open {
+                self.show_spectral_audit_modal = false;
+            }
+            if rerun_req {
+                self.execute_palette_action(PaletteAction::RunSpectralAudit);
+            }
+            if let Some(is_csv) = export_req {
+                self.export_spectral_audit_dialog(is_csv);
             }
         }
     }

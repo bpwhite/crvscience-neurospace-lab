@@ -124,6 +124,27 @@ enum Commands {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Compute population DFT bandpower (Delta..Gamma), Golomb-Hansel synchrony, Fano factor, and criticality branching audit
+    SpectralAudit {
+        /// Model code (M0..M14)
+        #[arg(short, long, default_value = "M13")]
+        model: String,
+        /// Dataset code (D1..D7)
+        #[arg(short, long, default_value = "D4")]
+        dataset: String,
+        /// Warmup simulation steps before recording window
+        #[arg(short, long, default_value_t = 30)]
+        steps: usize,
+        /// Recording window length in simulation ticks (16..256)
+        #[arg(long, default_value_t = 64)]
+        window: usize,
+        /// Output format: table, json, or csv
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional path to write JSON or CSV output
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[cfg(windows)]
@@ -410,6 +431,88 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{text}");
             }
         }
+        Commands::SpectralAudit {
+            model,
+            dataset,
+            steps,
+            window,
+            format,
+            out,
+        } => {
+            let m = ModelArch::ALL
+                .iter()
+                .copied()
+                .find(|a| a.code().eq_ignore_ascii_case(&model))
+                .ok_or_else(|| format!("Unknown model code '{model}'; expected M0..M14"))?;
+            let ds = DatasetId::ALL
+                .iter()
+                .copied()
+                .find(|d| d.code().eq_ignore_ascii_case(&dataset))
+                .ok_or_else(|| format!("Unknown dataset code '{dataset}'; expected D1..D7"))?;
+            let sim = NeuralSpaceSim::new(m, ds, 2026);
+            let audit = sim.run_spectral_synchrony_audit(steps, window);
+            let text = match format.to_ascii_lowercase().as_str() {
+                "json" => audit.to_json_pretty()?,
+                "csv" => audit.to_csv(),
+                "table" => {
+                    let mut buf = format!(
+                        "NeuroSpace Lab Population Spectral & Criticality Audit | {} on {} (warmup={}, window={} @ {:.0} Hz)\n",
+                        m.code(),
+                        ds.code(),
+                        audit.warmup_steps,
+                        audit.window_steps,
+                        audit.sample_rate_hz
+                    );
+                    buf.push_str(&format!(
+                        "Regime: {} | Peak={:.2} Hz | H_spec={:.3} | Sync chi={:.3} | Fano={:.3} | Branching sigma={:.3}\n",
+                        audit.dynamical_regime,
+                        audit.peak_frequency_hz,
+                        audit.spectral_entropy,
+                        audit.synchrony_index,
+                        audit.mean_fano_factor,
+                        audit.branching_ratio_sigma
+                    ));
+                    buf.push_str(&format!(
+                        "Bandpower: Delta={:.1}% | Theta={:.1}% | Alpha={:.1}% | Beta={:.1}% | Gamma={:.1}%\n\n",
+                        audit.delta_power_rel * 100.0,
+                        audit.theta_power_rel * 100.0,
+                        audit.alpha_power_rel * 100.0,
+                        audit.beta_power_rel * 100.0,
+                        audit.gamma_power_rel * 100.0
+                    ));
+                    buf.push_str(&format!(
+                        "{:<6} {:<30} {:>6} {:>10} {:>10} {:>10}\n",
+                        "Layer", "Role", "N", "MeanAct", "ActVar", "Fano"
+                    ));
+                    for ls in &audit.layer_stats {
+                        buf.push_str(&format!(
+                            "L{:<5} {:<30} {:>6} {:>10.4} {:>10.5} {:>10.4}\n",
+                            ls.layer,
+                            ls.role_label,
+                            ls.neuron_count,
+                            ls.mean_activity,
+                            ls.activity_variance,
+                            ls.mean_fano_factor
+                        ));
+                    }
+                    buf
+                }
+                other => {
+                    return Err(
+                        format!("Unsupported format '{other}'; expected table, json, or csv").into(),
+                    );
+                }
+            };
+            if let Some(out_path) = out {
+                std::fs::write(&out_path, &text)?;
+                println!(
+                    "Wrote spectral & criticality audit ({format}) to {}",
+                    out_path.display()
+                );
+            } else {
+                println!("{text}");
+            }
+        }
     }
     Ok(())
 }
@@ -487,6 +590,45 @@ mod tests {
                 assert_eq!(recovery_steps, 15);
                 assert_eq!(format, "csv");
                 assert_eq!(out, Some(PathBuf::from("exports/robustness.csv")));
+            }
+            _ => panic!("unexpected command parsed"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_spectral_audit_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "neurospace-lab",
+            "spectral-audit",
+            "--model",
+            "M13",
+            "--dataset",
+            "D4",
+            "--steps",
+            "25",
+            "--window",
+            "64",
+            "--format",
+            "json",
+            "--out",
+            "exports/spectral.json",
+        ])
+        .expect("clap parses spectral-audit");
+        match parsed.command {
+            Some(Commands::SpectralAudit {
+                model,
+                dataset,
+                steps,
+                window,
+                format,
+                out,
+            }) => {
+                assert_eq!(model, "M13");
+                assert_eq!(dataset, "D4");
+                assert_eq!(steps, 25);
+                assert_eq!(window, 64);
+                assert_eq!(format, "json");
+                assert_eq!(out, Some(PathBuf::from("exports/spectral.json")));
             }
             _ => panic!("unexpected command parsed"),
         }

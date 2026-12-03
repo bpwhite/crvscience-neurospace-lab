@@ -3733,4 +3733,328 @@ impl NeuralSpaceSim {
             lesion_scenarios,
         }
     }
+
+    /// Runs a deterministic recording window (`window_steps` ticks after `warmup_steps`)
+    /// to compute population DFT bandpower (Delta/Theta/Alpha/Beta/Gamma), normalized
+    /// spectral entropy, Golomb-Hansel synchrony index `chi`, mean Fano factor,
+    /// branching-ratio criticality proxy `sigma`, and per-layer spectral breakdowns.
+    pub fn run_spectral_synchrony_audit(
+        &self,
+        warmup_steps: usize,
+        window_steps: usize,
+    ) -> SpectralSynchronyAudit {
+        let warmup = warmup_steps.clamp(5, 160);
+        let n_win = window_steps.clamp(16, 256);
+        let fs_hz = 100.0_f64; // Effective 100 Hz simulation tick sampling rate (Nyquist = 50 Hz)
+
+        let mut probe = Self::new(self.model, self.dataset_id, 2026);
+        probe.goal = self.goal;
+        probe.params = self.params.clone();
+        for _ in 0..warmup {
+            probe.step_simulation();
+        }
+
+        let n_neurons = probe.neurons.len().max(1);
+        let mut global_trace: Vec<f64> = Vec::with_capacity(n_win);
+        let mut neuron_traces: Vec<Vec<f64>> = vec![Vec::with_capacity(n_win); n_neurons];
+        let mut active_counts: Vec<f64> = Vec::with_capacity(n_win);
+
+        for _ in 0..n_win {
+            probe.step_simulation();
+            let mut sum_act = 0.0_f64;
+            let mut active_n = 0usize;
+            for (idx, n) in probe.neurons.iter().enumerate() {
+                let a = if n.ablated {
+                    0.0
+                } else {
+                    f64::from(n.activation.abs())
+                };
+                sum_act += a;
+                if n.spiked || a > 0.35 {
+                    active_n += 1;
+                }
+                if idx < neuron_traces.len() {
+                    neuron_traces[idx].push(a);
+                }
+            }
+            global_trace.push(sum_act / (n_neurons as f64));
+            active_counts.push(active_n as f64);
+        }
+
+        // Mean-center global LFP/population trace and compute one-sided DFT power spectrum
+        let g_mean = global_trace.iter().sum::<f64>() / (n_win as f64);
+        let centered: Vec<f64> = global_trace.iter().map(|v| v - g_mean).collect();
+        let half_bins = (n_win / 2).max(1);
+        let mut freqs_hz = Vec::with_capacity(half_bins);
+        let mut powers = Vec::with_capacity(half_bins);
+        let two_pi = 2.0 * std::f64::consts::PI;
+
+        for k in 1..=half_bins {
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            let freq = (k as f64) * fs_hz / (n_win as f64);
+            for (t, &x) in centered.iter().enumerate() {
+                let angle = two_pi * (k as f64) * (t as f64) / (n_win as f64);
+                re += x * angle.cos();
+                im -= x * angle.sin();
+            }
+            let psd = (re * re + im * im) / (n_win as f64);
+            freqs_hz.push(freq);
+            powers.push(psd.max(0.0));
+        }
+
+        let total_power: f64 = powers.iter().sum();
+        let mut delta_p = 0.0_f64;
+        let mut theta_p = 0.0_f64;
+        let mut alpha_p = 0.0_f64;
+        let mut beta_p = 0.0_f64;
+        let mut gamma_p = 0.0_f64;
+        let mut peak_idx = 0usize;
+        let mut peak_val = -1.0_f64;
+
+        for (i, (&f, &p)) in freqs_hz.iter().zip(powers.iter()).enumerate() {
+            if p > peak_val {
+                peak_val = p;
+                peak_idx = i;
+            }
+            if f < 4.0 {
+                delta_p += p;
+            } else if f < 8.0 {
+                theta_p += p;
+            } else if f < 13.0 {
+                alpha_p += p;
+            } else if f < 30.0 {
+                beta_p += p;
+            } else {
+                gamma_p += p;
+            }
+        }
+
+        let (delta_rel, theta_rel, alpha_rel, beta_rel, gamma_rel) = if total_power > 1e-15 {
+            (
+                delta_p / total_power,
+                theta_p / total_power,
+                alpha_p / total_power,
+                beta_p / total_power,
+                gamma_p / total_power,
+            )
+        } else {
+            (0.2, 0.2, 0.2, 0.2, 0.2)
+        };
+
+        let peak_frequency_hz = freqs_hz.get(peak_idx).copied().unwrap_or(0.0);
+
+        // Normalized Shannon spectral entropy in [0, 1]
+        let spectral_entropy = if total_power > 1e-15 && powers.len() > 1 {
+            let mut h = 0.0_f64;
+            for &p in &powers {
+                let pr = p / total_power;
+                if pr > 1e-15 {
+                    h -= pr * pr.ln();
+                }
+            }
+            (h / (powers.len() as f64).ln()).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
+        // Golomb-Hansel population synchrony index chi = sqrt(Var(global) / mean(Var(neuron_i)))
+        let var_global = centered.iter().map(|v| v * v).sum::<f64>() / (n_win as f64);
+        let mut var_neuron_sum = 0.0_f64;
+        let mut fano_sum = 0.0_f64;
+        let mut fano_cnt = 0usize;
+        for tr in &neuron_traces {
+            let m = tr.iter().sum::<f64>() / (n_win as f64);
+            let v = tr.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n_win as f64);
+            var_neuron_sum += v;
+            if m > 1e-6 {
+                fano_sum += v / m;
+                fano_cnt += 1;
+            }
+        }
+        let mean_neuron_var = var_neuron_sum / (n_neurons as f64);
+        let synchrony_index = if mean_neuron_var > 1e-12 {
+            (var_global / mean_neuron_var).clamp(0.0, 1.0).sqrt()
+        } else {
+            0.0
+        };
+        let mean_fano_factor = if fano_cnt > 0 {
+            fano_sum / (fano_cnt as f64)
+        } else {
+            0.0
+        };
+
+        // Branching-ratio criticality proxy sigma = mean(A_{t+1} / A_t) over active steps
+        let mut br_sum = 0.0_f64;
+        let mut br_cnt = 0usize;
+        for w in active_counts.windows(2) {
+            if w[0] >= 1.0 {
+                br_sum += w[1] / w[0];
+                br_cnt += 1;
+            }
+        }
+        let branching_ratio_sigma = if br_cnt > 0 {
+            br_sum / (br_cnt as f64)
+        } else {
+            0.0
+        };
+
+        let dynamical_regime = if br_cnt == 0 || g_mean < 1e-4 {
+            "Quiescent"
+        } else if synchrony_index >= 0.72 || branching_ratio_sigma > 1.15 {
+            "Supercritical / Hypersynchronous"
+        } else if (0.85..=1.15).contains(&branching_ratio_sigma) {
+            "Near-Critical (Edge of Chaos)"
+        } else {
+            "Subcritical / Asynchronous Irregular"
+        }
+        .to_string();
+
+        // Per-layer spectral breakdown
+        let mut layer_ids: Vec<usize> = probe.neurons.iter().map(|n| n.layer).collect();
+        layer_ids.sort_unstable();
+        layer_ids.dedup();
+        let mut layer_stats = Vec::with_capacity(layer_ids.len());
+        for lid in layer_ids {
+            let member_indices: Vec<usize> = probe
+                .neurons
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.layer == lid)
+                .map(|(i, _)| i)
+                .collect();
+            let count = member_indices.len();
+            if count == 0 {
+                continue;
+            }
+            let mut l_mean_sum = 0.0_f64;
+            let mut l_fano_sum = 0.0_f64;
+            let mut l_fano_cnt = 0usize;
+            let mut l_trace = vec![0.0_f64; n_win];
+            for &idx in &member_indices {
+                let tr = &neuron_traces[idx];
+                let m = tr.iter().sum::<f64>() / (n_win as f64);
+                let v = tr.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n_win as f64);
+                l_mean_sum += m;
+                if m > 1e-6 {
+                    l_fano_sum += v / m;
+                    l_fano_cnt += 1;
+                }
+                for (t, &val) in tr.iter().enumerate() {
+                    l_trace[t] += val / (count as f64);
+                }
+            }
+            let lm = l_trace.iter().sum::<f64>() / (n_win as f64);
+            let l_var = l_trace.iter().map(|v| (v - lm) * (v - lm)).sum::<f64>() / (n_win as f64);
+            let role_label = probe
+                .neurons
+                .get(member_indices[0])
+                .map(|n| n.role.label_for_model(self.model, lid))
+                .unwrap_or("Layer");
+            layer_stats.push(LayerSpectralStats {
+                layer: lid,
+                role_label: role_label.to_string(),
+                neuron_count: count,
+                mean_activity: l_mean_sum / (count as f64),
+                activity_variance: l_var,
+                mean_fano_factor: if l_fano_cnt > 0 {
+                    l_fano_sum / (l_fano_cnt as f64)
+                } else {
+                    0.0
+                },
+            });
+        }
+
+        SpectralSynchronyAudit {
+            model: self.model,
+            dataset: self.dataset_id,
+            warmup_steps: warmup,
+            window_steps: n_win,
+            sample_rate_hz: fs_hz,
+            mean_population_activity: g_mean,
+            peak_frequency_hz,
+            spectral_entropy,
+            synchrony_index,
+            mean_fano_factor,
+            branching_ratio_sigma,
+            dynamical_regime,
+            delta_power_rel: delta_rel,
+            theta_power_rel: theta_rel,
+            alpha_power_rel: alpha_rel,
+            beta_power_rel: beta_rel,
+            gamma_power_rel: gamma_rel,
+            layer_stats,
+        }
+    }
+}
+
+/// Per-layer oscillatory activity and Fano-factor summary within a spectral recording window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayerSpectralStats {
+    pub layer: usize,
+    pub role_label: String,
+    pub neuron_count: usize,
+    pub mean_activity: f64,
+    pub activity_variance: f64,
+    pub mean_fano_factor: f64,
+}
+
+/// Population DFT bandpower, Golomb-Hansel synchrony, Fano factor, and criticality branching audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpectralSynchronyAudit {
+    pub model: ModelArch,
+    pub dataset: DatasetId,
+    pub warmup_steps: usize,
+    pub window_steps: usize,
+    pub sample_rate_hz: f64,
+    pub mean_population_activity: f64,
+    pub peak_frequency_hz: f64,
+    pub spectral_entropy: f64,
+    pub synchrony_index: f64,
+    pub mean_fano_factor: f64,
+    pub branching_ratio_sigma: f64,
+    pub dynamical_regime: String,
+    pub delta_power_rel: f64,
+    pub theta_power_rel: f64,
+    pub alpha_power_rel: f64,
+    pub beta_power_rel: f64,
+    pub gamma_power_rel: f64,
+    pub layer_stats: Vec<LayerSpectralStats>,
+}
+
+impl SpectralSynchronyAudit {
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut csv = String::from(
+            "section,metric_or_layer,role_or_band,value_a,value_b,value_c\n",
+        );
+        csv.push_str(&format!(
+            "summary,global,regime_and_sync,{:.6},{:.6},{:.6}\n",
+            self.synchrony_index, self.branching_ratio_sigma, self.spectral_entropy
+        ));
+        csv.push_str(&format!(
+            "summary,global,peak_hz_and_fano,{:.4},{:.6},{:.6}\n",
+            self.peak_frequency_hz, self.mean_fano_factor, self.mean_population_activity
+        ));
+        for (band, val) in [
+            ("delta_0.5_4Hz", self.delta_power_rel),
+            ("theta_4_8Hz", self.theta_power_rel),
+            ("alpha_8_13Hz", self.alpha_power_rel),
+            ("beta_13_30Hz", self.beta_power_rel),
+            ("gamma_30_50Hz", self.gamma_power_rel),
+        ] {
+            csv.push_str(&format!("bandpower,global,{band},{val:.6},0.0,0.0\n"));
+        }
+        for ls in &self.layer_stats {
+            let esc = ls.role_label.replace('"', "\"\"");
+            csv.push_str(&format!(
+                "layer,L{},\"{}\",{:.6},{:.6},{:.6}\n",
+                ls.layer, esc, ls.mean_activity, ls.activity_variance, ls.mean_fano_factor
+            ));
+        }
+        csv
+    }
 }

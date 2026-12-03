@@ -1374,3 +1374,62 @@ fn adversarial_lesion_stress_audit_and_ctrl_k_modal() {
     let _ = ctx.run(raw, |c| app.ui_step(c));
     assert!(!app.show_robustness_audit_modal);
 }
+
+#[test]
+fn spectral_synchrony_audit_computes_bandpower_exports_and_modal_lifecycle() {
+    let sim = NeuralSpaceSim::new(
+        ModelArch::M13CerebralCortexGreyMatter,
+        DatasetId::D4PlantSpecies,
+        2026,
+    );
+    let audit = sim.run_spectral_synchrony_audit(20, 48);
+    assert_eq!(audit.window_steps, 48);
+    let band_sum = audit.delta_power_rel
+        + audit.theta_power_rel
+        + audit.alpha_power_rel
+        + audit.beta_power_rel
+        + audit.gamma_power_rel;
+    assert!(
+        (band_sum - 1.0).abs() < 1e-6,
+        "relative bandpowers must sum to 1.0, got {band_sum}"
+    );
+    assert!((0.0..=1.0).contains(&audit.spectral_entropy));
+    assert!((0.0..=1.0).contains(&audit.synchrony_index));
+    assert!(audit.mean_fano_factor.is_finite() && audit.mean_fano_factor >= 0.0);
+    assert!(audit.branching_ratio_sigma.is_finite() && audit.branching_ratio_sigma >= 0.0);
+    assert!(!audit.layer_stats.is_empty());
+
+    let json = audit.to_json_pretty().expect("serialize spectral JSON");
+    let parsed: neurospace_lab::engine::SpectralSynchronyAudit =
+        serde_json::from_str(&json).expect("deserialize spectral JSON");
+    assert_eq!(parsed.window_steps, 48);
+    assert_eq!(parsed.layer_stats.len(), audit.layer_stats.len());
+
+    let csv = audit.to_csv();
+    assert_eq!(csv.lines().count(), 1 + 2 + 5 + audit.layer_stats.len());
+    assert!(csv.contains("delta_0.5_4Hz"));
+
+    let ctx = egui::Context::default();
+    let mut app = NeuroSpaceApp::new_headless();
+    app.running = false;
+    app.execute_palette_action(PaletteAction::RunSpectralAudit);
+    assert!(app.show_spectral_audit_modal);
+    assert!(app.last_spectral_audit.is_some());
+
+    let mut raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    raw.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = ctx.run(raw, |c| app.ui_step(c));
+    assert!(!app.show_spectral_audit_modal);
+}
